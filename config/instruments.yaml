@@ -1,0 +1,22 @@
+# 证券池集中配置 —— 策略与数据层唯一事实来源（规划书 §3.1）。
+# role: bond（固定权重，不参与 ERC）/ erc（参与 ERC）。
+#
+# price_limit：按比例推算涨跌停价所需（Tushare 日线无涨跌停价字段）。
+#   high_limit = pre_close × (1 + ratio)，low_limit = pre_close × (1 - ratio)。
+# price_limit_rules：按生效日覆盖 price_limit（取 date >= effective_from 中最近一条）。
+#   159915 深交所创业板ETF 自 2020-08-24（创业板注册制改革）起涨跌幅限制为 20%。
+instruments:
+  - {jq_code: "511260.XSHG", ts_code: "511260.SH", name: "国债ETF", role: bond, price_limit: 0.10}
+  - {jq_code: "518880.XSHG", ts_code: "518880.SH", name: "黄金ETF", role: erc, price_limit: 0.10}
+  - {jq_code: "159985.XSHE", ts_code: "159985.SZ", name: "豆粕ETF", role: erc, price_limit: 0.10}
+  - {jq_code: "159941.XSHE", ts_code: "159941.SZ", name: "纳指ETF", role: erc, price_limit: 0.10}
+  - {jq_code: "159980.XSHE", ts_code: "159980.SZ", name: "有色ETF", role: erc, price_limit: 0.10}
+  - jq_code: "159915.XSHE"
+    ts_code: "159915.SZ"
+    name: "创业板ETF"
+    role: erc
+    price_limit: 0.10
+    price_limit_rules:
+      - {effective_from: "2020-08-24", ratio: 0.20}
+  - {jq_code: "162719.XSHE", ts_code: "162719.SZ", name: "石油LOF", role: erc, price_limit: 0.10}
+  - {jq_code: "515220.XSHG", ts_code: "515220.SH", name: "煤炭ETF", role: erc, price_limit: 0.10}

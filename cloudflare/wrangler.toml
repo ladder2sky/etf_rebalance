@@ -1,0 +1,11 @@
+name = "erc-backtest"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+# D1 数据库绑定（规划书 §11.3）
+[[d1_databases]]
+binding = "DB"
+database_name = "etf-rebalance"
+database_id = "f0f8bd94-1505-4e47-8b97-3d8f4e9e3b07"
+migrations_dir = "migrations"

@@ -1,0 +1,36 @@
+# 策略参数模板（规划书 §13）——默认值即聚宽源码口径，不得擅自改动。
+# 证券池与涨跌停规则集中在 config/instruments.yaml。
+strategy:
+  name: erc_etf
+  initial_cash: 1000000
+  fixed_asset:
+    code: "511260.XSHG"
+    weight: 0.20
+  erc_assets:
+    - "518880.XSHG"
+    - "159985.XSHE"
+    - "159941.XSHE"
+    - "159980.XSHE"
+    - "159915.XSHE"
+    - "162719.XSHE"
+    - "515220.XSHG"
+  rebalance:
+    threshold: 0.05
+    invest_ratio: 0.995
+  covariance:
+    mode: dynamic
+    lookback: 250
+    update_interval: 20
+    shrinkage: 0.20
+    min_samples: 120
+  trading:
+    commission_rate: 0.0003
+    min_commission: 5
+    slippage: 0.002
+    lot_size: 100
+    adv_window: 20
+    adv_limit: 0.10
+  execution:
+    price_type: open
+    decision_data_cutoff: previous_close
+    sell_before_buy: true

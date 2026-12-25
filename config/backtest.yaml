@@ -1,0 +1,21 @@
+# 回测配置模板（规划书 §13）。日期与参数可配置。
+backtest:
+  start_date: "2021-01-04"
+  end_date: "2023-12-29"
+  warmup_trading_days: 300
+  frequency: daily
+  initial_account_mode: fresh
+  # 价格涨跌停按比例推算所需（Tushare 日线无涨跌停价字段），规则见 instruments.yaml
+  risk_free_rate: 0.0
+storage:
+  local_db: "runtime/local.db"
+  parquet_dir: "data/cache"
+# 阶段 5 D1 同步（默认关闭）：无论如何都会写本地 outbox；enabled=true 时提交后调用 Worker，
+# 失败按退避重试，达上限且 pause_backtest_on_sync_failure=true 则暂停回测。见规划书 §10 / §13。
+# 也可用环境变量 SYNC_ENABLED=true 临时开启（需 CF_WORKER_BASE_URL / CF_WORKER_AUTH_TOKEN）。
+sync:
+  enabled: false
+  sync_after_each_trade: false
+  max_retries: 5
+  retry_backoff_seconds: [1, 2, 5, 10, 30]
+  pause_backtest_on_sync_failure: true

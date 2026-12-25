@@ -1,0 +1,42 @@
+# ==================== 虚拟环境与依赖 ====================
+.venv/
+cloudflare/node_modules/
+
+# ==================== Python 缓存与构建产物 ====================
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+
+# ==================== 环境变量与密钥（切勿提交） ====================
+.env
+.env.*
+!.env.example
+# Cloudflare wrangler 本地密钥文件
+.dev.vars
+.dev.vars.*
+
+# ==================== 运行期账本与缓存 ====================
+runtime/
+data/cache/
+*.db
+*.db-wal
+*.db-shm
+
+# ==================== 报告产物 ====================
+reports/output/
+
+# ==================== Cloudflare wrangler 临时目录与账号缓存 ====================
+cloudflare/.wrangler/
+
+# ==================== 操作系统与编辑器 ====================
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
