@@ -13,10 +13,15 @@ from data.data_manager import DataManager, Instrument, load_instruments
 from data.downloader import (
     DAILY_COLUMNS,
     DIVIDEND_COLUMNS,
+    _merge,
     download_all,
+    download_calendar,
     download_security,
     normalize_daily,
     normalize_dividends,
+    refresh_all,
+    refresh_calendar,
+    refresh_security,
 )
 from data.tushare_client import TushareError, to_jq_code, to_ts_code, to_ts_date
 from strategy.strategy import BOND, CORR_NB, NONBOND, VOL_NB
@@ -284,3 +289,127 @@ def test_data_manager_warmup_and_ready(tmp_path):
     dm.ensure_ready(["A", "B"])
     with pytest.raises(FileNotFoundError):
         dm.ensure_ready(["A", "MISSING"])
+
+
+# ============================ 增量刷新（FakeClient，记录区间） ============================
+class RangeClient:
+    """按日期区间切分的 FakeClient，并记录每次调用的 ``(接口, ..., start, end)``。"""
+
+    def __init__(self, raw_by_code, adj_by_code, cal, div_by_code=None):
+        self._raw = raw_by_code
+        self._adj = adj_by_code
+        self._cal = cal
+        self._div = div_by_code or {}
+        self.calls = []
+
+    @staticmethod
+    def _slice(df, col, start, end):
+        if df is None or len(df) == 0:
+            return df
+        s, e = to_ts_date(start), to_ts_date(end)
+        vals = df[col].astype(str)
+        return df[(vals >= s) & (vals <= e)].reset_index(drop=True)
+
+    def fund_daily(self, code, start, end):
+        self.calls.append(("fund_daily", code, to_ts_date(start), to_ts_date(end)))
+        return self._slice(self._raw[code], "trade_date", start, end)
+
+    def fund_adj(self, code, start, end):
+        self.calls.append(("fund_adj", code, to_ts_date(start), to_ts_date(end)))
+        return self._slice(self._adj[code], "trade_date", start, end)
+
+    def fund_div(self, code, start, end):
+        self.calls.append(("fund_div", code, to_ts_date(start), to_ts_date(end)))
+        return self._slice(self._div.get(code, pd.DataFrame()), "ex_date", start, end)
+
+    def trade_calendar(self, start, end, exchange="SSE"):
+        self.calls.append(("trade_cal", exchange, to_ts_date(start), to_ts_date(end)))
+        return self._slice(self._cal, "cal_date", start, end)
+
+
+def test_merge_dedups_keeping_latest_and_sorts():
+    old = pd.DataFrame({"date": ["2021-01-05", "2021-01-04"], "close": [10.0, 9.0]})
+    new = pd.DataFrame({"date": ["2021-01-05", "2021-01-06"], "close": [11.0, 12.0]})
+    merged = _merge(old, new, "date")
+    assert list(merged["date"]) == ["2021-01-04", "2021-01-05", "2021-01-06"]
+    assert merged.loc[merged["date"] == "2021-01-05", "close"].iloc[0] == 11.0  # 保留新值
+    assert _merge(None, None, "date") is None
+    assert list(_merge(old, None, "date")["date"]) == ["2021-01-04", "2021-01-05"]
+
+
+def _range_client(code="511260.XSHG", dates=("20210104", "20210105", "20210106")):
+    return RangeClient(
+        raw_by_code={code: _raw(list(dates))},
+        adj_by_code={code: pd.DataFrame({"trade_date": list(dates), "adj_factor": [1.0] * len(dates)})},
+        cal=pd.DataFrame({"cal_date": list(dates), "is_open": [1] * len(dates)}),
+    )
+
+
+def test_refresh_security_fetches_only_new_range(tmp_path):
+    code = "511260.XSHG"
+    inst = Instrument(code, "511260.SH", "国债ETF", "bond")
+    client = _range_client(code)
+    download_security(client, inst, "2021-01-04", "2021-01-05", tmp_path)
+    client.calls.clear()
+
+    meta = refresh_security(client, inst, "2021-01-06", tmp_path)
+    daily_calls = [c for c in client.calls if c[0] == "fund_daily"]
+    assert daily_calls == [("fund_daily", code, "20210106", "20210106")]  # 只拉新的一天
+    df = pd.read_parquet(tmp_path / "daily" / f"{code}.parquet")
+    assert list(df["date"]) == ["2021-01-04", "2021-01-05", "2021-01-06"]
+    assert meta["rows"] == 3 and meta["end"] == "2021-01-06"
+    assert meta["refreshed_from"] == "2021-01-06"
+
+
+def test_refresh_security_noop_when_up_to_date(tmp_path):
+    code = "511260.XSHG"
+    inst = Instrument(code, "511260.SH", "国债ETF", "bond")
+    client = _range_client(code)
+    download_security(client, inst, "2021-01-04", "2021-01-06", tmp_path)
+    client.calls.clear()
+
+    meta = refresh_security(client, inst, "2021-01-06", tmp_path)
+    assert [c for c in client.calls if c[0] == "fund_daily"] == []
+    df = pd.read_parquet(tmp_path / "daily" / f"{code}.parquet")
+    assert len(df) == 3
+    assert meta["refreshed_from"] > "2021-01-06"
+
+
+def test_refresh_calendar_fetches_only_new_range(tmp_path):
+    client = RangeClient(
+        raw_by_code={}, adj_by_code={},
+        cal=pd.DataFrame({"cal_date": ["20210104", "20210105", "20210106"], "is_open": [1, 1, 0]}),
+    )
+    download_calendar(client, "2021-01-04", "2021-01-05", tmp_path)
+    client.calls.clear()
+
+    meta = refresh_calendar(client, "2021-01-06", tmp_path)
+    assert [c for c in client.calls if c[0] == "trade_cal"] == [
+        ("trade_cal", "SSE", "20210106", "20210106")
+    ]
+    df = pd.read_parquet(tmp_path / "calendar.parquet")
+    assert list(df["cal_date"]) == ["20210104", "20210105", "20210106"]
+    assert meta["end"] == "20210106"
+
+
+def test_refresh_all_writes_metadata_and_appends(tmp_path):
+    code = "511260.XSHG"
+    inst = Instrument(code, "511260.SH", "国债ETF", "bond")
+    client = _range_client(code)
+    download_all(client, [inst], "2021-01-04", "2021-01-05", tmp_path)
+
+    meta = refresh_all(client, [inst], "2021-01-06", tmp_path)
+    written = json.loads((tmp_path / "metadata.json").read_text(encoding="utf-8"))
+    assert written["range"]["end"] == "20210106"
+    assert written["securities"][code]["rows"] == 3
+    assert meta["calendar"]["end"] == "20210106"
+
+
+def test_refresh_security_backfills_when_cache_missing(tmp_path):
+    code = "511260.XSHG"
+    inst = Instrument(code, "511260.SH", "国债ETF", "bond")
+    client = _range_client(code)
+    meta = refresh_security(client, inst, "2021-01-06", tmp_path, default_start="2021-01-04")
+    daily_calls = [c for c in client.calls if c[0] == "fund_daily"]
+    assert daily_calls == [("fund_daily", code, "20210104", "20210106")]  # 缓存缺失走全量区间
+    assert meta["rows"] == 3

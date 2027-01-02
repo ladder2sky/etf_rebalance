@@ -465,7 +465,7 @@ def initialize(context):
     W = _cov_to_weights(STATIC_COV)
 
     run_daily(update_cov_if_needed, time='before_open')
-    run_daily(check_and_rebalance, time='10:15')
+    run_daily(check_and_rebalance, time='13:00')
 
 
 # ============================ 动态协方差 ============================

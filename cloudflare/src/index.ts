@@ -53,6 +53,17 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const SIDES = new Set(["BUY", "SELL"]);
 
+/** 现金伪标的（§11 方案 A）：与普通标的走同一套「改成多少」流程。 */
+const CASH = "CASH";
+/** 复权事件类型（§3.5.2）：现金分红 / 份额拆分。 */
+const ACTION_KINDS = new Set(["dividend", "split"]);
+/** 复权事件核对状态（§7.2）。 */
+const ACTION_STATUSES = new Set(["pending", "confirmed"]);
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
 /** 十进制字符串数值校验（允许负数与小数）。 */
 function isNumeric(v: unknown): v is string {
   if (typeof v !== "string" || v.trim() === "") return false;
@@ -420,6 +431,378 @@ async function failRun(runId: string, request: Request, env: Env): Promise<Respo
 }
 
 // ---------------------------------------------------------------------------
+// 半自动化实盘（run_id='live'）端点（设计文档 §8）
+// ---------------------------------------------------------------------------
+
+/**
+ * POST /api/v1/positions/update —— 标的级数量更新（含现金伪标的，§8.1 / §11）。
+ *
+ * 单事务 `D1 batch` 内更新 `positions` / `accounts.cash` / 写 `portfolio_edits`，
+ * `accounts.version += 1`；可选 `edit_id` 幂等（重复提交安全返回 `duplicate`）。
+ * 响应含 `before` / `after` 快照，供 Hermes 写前回显与写后复核（§10.4 / §12.7）。
+ */
+async function updatePositions(request: Request, env: Env): Promise<Response> {
+  const body = await readJson(request);
+  if (!body || typeof body !== "object") return fail(400, "invalid_body", "request body must be JSON");
+  const { run_id, updates, note, edit_id } = body;
+
+  if (typeof run_id !== "string" || !ID_RE.test(run_id)) {
+    return fail(400, "invalid_run_id", "run_id must match [A-Za-z0-9_.:-]{1,128}");
+  }
+  if (!Array.isArray(updates) || updates.length === 0) {
+    return fail(400, "invalid_updates", "updates must be a non-empty array");
+  }
+  if (edit_id != null && (typeof edit_id !== "string" || !ID_RE.test(edit_id))) {
+    return fail(400, "invalid_edit_id", "edit_id must match [A-Za-z0-9_.:-]{1,128}");
+  }
+
+  const items: { code: string; quantity: number | string; isCash: boolean }[] = [];
+  const seen = new Set<string>();
+  for (const u of updates) {
+    if (!u || typeof u !== "object") return fail(400, "invalid_updates", "each update must be an object");
+    const code = u.code;
+    if (typeof code !== "string") return fail(400, "invalid_code", "each update.code must be a string");
+    if (seen.has(code)) return fail(400, "duplicate_code", `duplicate code in updates: ${code}`);
+    seen.add(code);
+
+    if (code === CASH) {
+      if (!isNumeric(u.quantity) || Number(u.quantity) < 0) {
+        return fail(400, "invalid_quantity", "CASH quantity must be a non-negative numeric string");
+      }
+      items.push({ code, quantity: String(u.quantity), isCash: true });
+    } else {
+      if (!CODE_RE.test(code)) {
+        return fail(400, "invalid_code", `code must be a 6-digit XSHG/XSHE code or ${CASH}: ${code}`);
+      }
+      if (!isInteger(u.quantity) || u.quantity < 0) {
+        return fail(400, "invalid_quantity", "position quantity must be a non-negative integer");
+      }
+      items.push({ code, quantity: u.quantity, isCash: false });
+    }
+  }
+
+  // 幂等键：请求级 edit_id 派生到每个标的（`portfolio_edits` 主键为 edit_id）。
+  const requestKey = typeof edit_id === "string" && edit_id ? edit_id : `auto-${crypto.randomUUID()}`;
+  const rows = items.map((it) => ({ ...it, editId: `${requestKey}:${it.code}` }));
+
+  const placeholders = rows.map(() => "?").join(",");
+  const dup = await env.DB.prepare(
+    `SELECT edit_id FROM portfolio_edits WHERE edit_id IN (${placeholders})`,
+  )
+    .bind(...rows.map((r) => r.editId))
+    .all();
+  if ((dup.results ?? []).length > 0) {
+    return json({ status: "duplicate", applied: false, run_id, edit_id: requestKey });
+  }
+
+  const account = await env.DB.prepare("SELECT cash, version FROM accounts WHERE account_id = ?")
+    .bind(run_id)
+    .first();
+  if (!account) return fail(404, "not_found", `account for run ${run_id} not found`);
+
+  const { results: posRows } = await env.DB.prepare(
+    "SELECT code, quantity FROM positions WHERE account_id = ?",
+  )
+    .bind(run_id)
+    .all();
+  const posMap = new Map<string, number>(
+    (posRows ?? []).map((r: any) => [String(r.code), Number(r.quantity)]),
+  );
+
+  const before: Record<string, string | number> = {};
+  for (const r of rows) {
+    before[r.code] = r.isCash ? String(account.cash) : (posMap.get(r.code) ?? 0);
+  }
+
+  const now = nowIso();
+  const version = Number(account.version) + 1;
+  const statements: D1PreparedStatement[] = [];
+  const cashRow = rows.find((r) => r.isCash);
+  if (cashRow) {
+    // 只改现金与版本号；total_value 由 compute_rebalance / 快照回写（§7.1）。
+    statements.push(
+      env.DB.prepare(
+        "UPDATE accounts SET cash = ?, version = ?, updated_at = ? WHERE account_id = ?",
+      ).bind(String(cashRow.quantity), version, now, run_id),
+    );
+  } else {
+    statements.push(
+      env.DB.prepare("UPDATE accounts SET version = ?, updated_at = ? WHERE account_id = ?")
+        .bind(version, now, run_id),
+    );
+  }
+
+  for (const r of rows) {
+    if (!r.isCash) {
+      // 半自动默认 sellable = quantity（§7.1.2）；cost_price 保留旧值，新建记 '0'。
+      statements.push(
+        env.DB.prepare(
+          `INSERT INTO positions (account_id, code, quantity, sellable, cost_price, valuation_price, updated_at)
+           VALUES (?, ?, ?, ?, '0', '0', ?)
+           ON CONFLICT(account_id, code) DO UPDATE SET
+             quantity = excluded.quantity,
+             sellable = excluded.quantity,
+             updated_at = excluded.updated_at`,
+        ).bind(run_id, r.code, r.quantity, r.quantity, now),
+      );
+    }
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO portfolio_edits (edit_id, run_id, code, old_quantity, new_quantity, source, note, created_at)
+         VALUES (?, ?, ?, ?, ?, 'hermes', ?, ?)`,
+      ).bind(r.editId, run_id, r.code, String(before[r.code]), String(r.quantity), note == null ? null : String(note), now),
+    );
+  }
+
+  try {
+    await env.DB.batch(statements);
+  } catch (e) {
+    return fail(500, "positions_update_failed", e instanceof Error ? e.message : String(e));
+  }
+
+  const { results: afterRows } = await env.DB.prepare(
+    "SELECT code, quantity FROM positions WHERE account_id = ?",
+  )
+    .bind(run_id)
+    .all();
+  const afterMap = new Map<string, number>(
+    (afterRows ?? []).map((r: any) => [String(r.code), Number(r.quantity)]),
+  );
+  const after: Record<string, string | number> = {};
+  for (const r of rows) {
+    after[r.code] = r.isCash ? String(r.quantity) : (afterMap.get(r.code) ?? 0);
+  }
+
+  return json({ status: "ok", applied: true, run_id, edit_id: requestKey, before, after, version });
+}
+
+/** GET /api/v1/strategy-state?run_id= —— 读策略状态（day_count / 协方差来源 / 权重快照，§10.1）。 */
+async function getStrategyState(url: URL, env: Env): Promise<Response> {
+  const runId = url.searchParams.get("run_id");
+  if (!runId) return fail(400, "missing_run_id", "run_id query parameter required");
+  const row = await env.DB.prepare("SELECT * FROM strategy_state WHERE run_id = ?").bind(runId).first();
+  return json({ strategy_state: row ?? null });
+}
+
+/**
+ * POST /api/v1/strategy-state —— 写策略状态（部分更新，未提供的字段沿用旧值，§10.1）。
+ *
+ * `live_start` 为建仓日（day_count 起点，§3.4 / §10.5）。
+ */
+async function putStrategyState(request: Request, env: Env): Promise<Response> {
+  const body = await readJson(request);
+  if (!body || typeof body !== "object") return fail(400, "invalid_body", "request body must be JSON");
+  const { run_id, day_count, live_start, last_update_date, cov_source, weights_json } = body;
+
+  if (typeof run_id !== "string" || !ID_RE.test(run_id)) {
+    return fail(400, "invalid_run_id", "run_id must match [A-Za-z0-9_.:-]{1,128}");
+  }
+  if (day_count != null && (!isInteger(day_count) || day_count < 0)) {
+    return fail(400, "invalid_day_count", "day_count must be a non-negative integer");
+  }
+  for (const [key, value] of [["live_start", live_start], ["last_update_date", last_update_date]] as const) {
+    if (value != null && !DATE_RE.test(String(value))) {
+      return fail(400, `invalid_${key}`, `${key} must be YYYY-MM-DD`);
+    }
+  }
+  if (cov_source != null && typeof cov_source !== "string") {
+    return fail(400, "invalid_cov_source", "cov_source must be a string");
+  }
+
+  let weightsText: string | null = null;
+  if (weights_json != null) {
+    weightsText = typeof weights_json === "string" ? weights_json : JSON.stringify(weights_json);
+  }
+
+  const current = await env.DB.prepare("SELECT * FROM strategy_state WHERE run_id = ?").bind(run_id).first();
+  const merged = {
+    day_count: day_count == null ? Number(current?.day_count ?? 0) : day_count,
+    live_start: live_start == null ? (current?.live_start ?? null) : String(live_start),
+    last_update_date: last_update_date == null ? (current?.last_update_date ?? null) : String(last_update_date),
+    cov_source: cov_source == null ? (current?.cov_source ?? null) : cov_source,
+    weights_json: weightsText == null ? (current?.weights_json ?? null) : weightsText,
+  };
+  const now = nowIso();
+
+  await env.DB.prepare(
+    `INSERT INTO strategy_state (run_id, day_count, live_start, last_update_date, cov_source, weights_json, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(run_id) DO UPDATE SET
+       day_count = excluded.day_count,
+       live_start = excluded.live_start,
+       last_update_date = excluded.last_update_date,
+       cov_source = excluded.cov_source,
+       weights_json = excluded.weights_json,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(
+      run_id, merged.day_count, merged.live_start, merged.last_update_date,
+      merged.cov_source, merged.weights_json, now,
+    )
+    .run();
+
+  return json({ status: "ok", run_id, strategy_state: { ...merged, updated_at: now } });
+}
+
+/** POST /api/v1/plans —— 存完整调仓计划 JSON（`plan_id` 主键，重复即幂等，§7.2）。 */
+async function createPlan(request: Request, env: Env): Promise<Response> {
+  const body = await readJson(request);
+  if (!body || typeof body !== "object") return fail(400, "invalid_body", "request body must be JSON");
+  const { plan_id, run_id, as_of, triggered, max_deviation, plan_json } = body;
+
+  if (typeof plan_id !== "string" || !ID_RE.test(plan_id)) {
+    return fail(400, "invalid_plan_id", "plan_id must match [A-Za-z0-9_.:-]{1,128}");
+  }
+  if (typeof run_id !== "string" || !ID_RE.test(run_id)) {
+    return fail(400, "invalid_run_id", "run_id must match [A-Za-z0-9_.:-]{1,128}");
+  }
+  if (typeof as_of !== "string" || as_of.trim() === "" || as_of.length > 64) {
+    return fail(400, "invalid_as_of", "as_of must be a non-empty string (ISO8601)");
+  }
+  if (plan_json == null) return fail(400, "invalid_plan_json", "plan_json is required");
+  if (max_deviation != null && !isNumeric(String(max_deviation))) {
+    return fail(400, "invalid_max_deviation", "max_deviation must be a numeric string");
+  }
+
+  const planText = typeof plan_json === "string" ? plan_json : JSON.stringify(plan_json);
+  const now = nowIso();
+  const res = await env.DB.prepare(
+    `INSERT OR IGNORE INTO rebalance_plans
+       (plan_id, run_id, as_of, triggered, max_deviation, plan_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      plan_id, run_id, as_of, triggered ? 1 : 0,
+      max_deviation == null ? null : String(max_deviation), planText, now,
+    )
+    .run();
+
+  const applied = (res.meta?.changes ?? 0) > 0;
+  return json({ status: applied ? "ok" : "duplicate", applied, plan_id, run_id });
+}
+
+/** GET /api/v1/corporate-actions?run_id=&ex_date= —— 读复权事件与核对状态（§3.5 / §10.6）。 */
+async function getCorporateActions(url: URL, env: Env): Promise<Response> {
+  const runId = url.searchParams.get("run_id");
+  if (!runId) return fail(400, "missing_run_id", "run_id query parameter required");
+  const exDate = url.searchParams.get("ex_date");
+  if (exDate != null && !DATE_RE.test(exDate)) {
+    return fail(400, "invalid_ex_date", "ex_date must be YYYY-MM-DD");
+  }
+  const sql = exDate
+    ? "SELECT * FROM corporate_actions WHERE run_id = ? AND ex_date = ? ORDER BY code"
+    : "SELECT * FROM corporate_actions WHERE run_id = ? ORDER BY ex_date, code";
+  const stmt = exDate ? env.DB.prepare(sql).bind(runId, exDate) : env.DB.prepare(sql).bind(runId);
+  const { results } = await stmt.all();
+  return json({ corporate_actions: results ?? [] });
+}
+
+/**
+ * POST /api/v1/corporate-actions —— 登记 / 确认复权事件（§3.5 / §8）。
+ *
+ * - `actions`：登记检测到的事件（按 `run_id + code + ex_date` 幂等 upsert，状态默认 `pending`）；
+ * - `confirm`：把已核对事件置为 `confirmed` 并记 `confirmed_at`。
+ */
+async function postCorporateActions(request: Request, env: Env): Promise<Response> {
+  const body = await readJson(request);
+  if (!body || typeof body !== "object") return fail(400, "invalid_body", "request body must be JSON");
+  const { run_id, actions, confirm, status } = body;
+
+  if (typeof run_id !== "string" || !ID_RE.test(run_id)) {
+    return fail(400, "invalid_run_id", "run_id must match [A-Za-z0-9_.:-]{1,128}");
+  }
+  const defaultStatus = status == null ? "pending" : String(status);
+  if (!ACTION_STATUSES.has(defaultStatus)) {
+    return fail(400, "invalid_status", "status must be pending or confirmed");
+  }
+  if (actions != null && !Array.isArray(actions)) {
+    return fail(400, "invalid_actions", "actions must be an array");
+  }
+  if (confirm != null && !Array.isArray(confirm)) {
+    return fail(400, "invalid_confirm", "confirm must be an array");
+  }
+
+  const now = nowIso();
+  const statements: D1PreparedStatement[] = [];
+
+  for (const a of actions ?? []) {
+    if (!a || typeof a !== "object") return fail(400, "invalid_actions", "each action must be an object");
+    const { code, ex_date, kind, cash_per_share, ratio, expected_qty } = a;
+    if (typeof code !== "string" || !CODE_RE.test(code)) {
+      return fail(400, "invalid_code", `action.code must be a 6-digit XSHG/XSHE code: ${code}`);
+    }
+    if (!DATE_RE.test(String(ex_date))) {
+      return fail(400, "invalid_ex_date", "action.ex_date must be YYYY-MM-DD");
+    }
+    if (typeof kind !== "string" || !ACTION_KINDS.has(kind)) {
+      return fail(400, "invalid_kind", "action.kind must be dividend or split");
+    }
+    if (kind === "dividend" && !isNumeric(String(cash_per_share))) {
+      return fail(400, "invalid_cash_per_share", "dividend action requires numeric cash_per_share");
+    }
+    if (kind === "split" && !isNumeric(String(ratio))) {
+      return fail(400, "invalid_ratio", "split action requires numeric ratio");
+    }
+    if (expected_qty != null && (!isInteger(expected_qty) || expected_qty < 0)) {
+      return fail(400, "invalid_expected_qty", "expected_qty must be a non-negative integer");
+    }
+
+    const actionId = `${run_id}:${code}:${String(ex_date)}`;
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO corporate_actions
+           (action_id, run_id, code, ex_date, kind, cash_per_share, ratio, expected_qty, status, confirmed_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(run_id, code, ex_date) DO UPDATE SET
+           kind = excluded.kind,
+           cash_per_share = excluded.cash_per_share,
+           ratio = excluded.ratio,
+           expected_qty = excluded.expected_qty,
+           status = excluded.status,
+           confirmed_at = excluded.confirmed_at`,
+      ).bind(
+        actionId, run_id, code, String(ex_date), kind,
+        cash_per_share == null ? null : String(cash_per_share),
+        ratio == null ? null : String(ratio),
+        expected_qty == null ? null : expected_qty,
+        defaultStatus,
+        defaultStatus === "confirmed" ? now : null,
+        now,
+      ),
+    );
+  }
+
+  for (const c of confirm ?? []) {
+    if (!c || typeof c !== "object" || typeof c.code !== "string" || !CODE_RE.test(c.code) || !DATE_RE.test(String(c.ex_date))) {
+      return fail(400, "invalid_confirm", "each confirm entry needs a valid code and ex_date");
+    }
+    statements.push(
+      env.DB.prepare(
+        `UPDATE corporate_actions SET status = 'confirmed', confirmed_at = ?
+         WHERE run_id = ? AND code = ? AND ex_date = ?`,
+      ).bind(now, run_id, c.code, String(c.ex_date)),
+    );
+  }
+
+  if (statements.length === 0) {
+    return fail(400, "empty_request", "provide actions and/or confirm");
+  }
+
+  try {
+    await env.DB.batch(statements);
+  } catch (e) {
+    return fail(500, "corporate_actions_write_failed", e instanceof Error ? e.message : String(e));
+  }
+
+  return json({
+    status: "ok",
+    run_id,
+    registered: (actions ?? []).length,
+    confirmed: (confirm ?? []).length,
+  });
+}
+
+// ---------------------------------------------------------------------------
 // 路由
 // ---------------------------------------------------------------------------
 
@@ -466,6 +849,18 @@ export default {
       response = await getDailyAssets(url, env);
     } else if (path === "/api/v1/rebalance-logs" && method === "POST") {
       response = await syncRebalanceLog(request, env);
+    } else if (path === "/api/v1/positions/update" && method === "POST") {
+      response = await updatePositions(request, env);
+    } else if (path === "/api/v1/strategy-state" && method === "GET") {
+      response = await getStrategyState(url, env);
+    } else if (path === "/api/v1/strategy-state" && method === "POST") {
+      response = await putStrategyState(request, env);
+    } else if (path === "/api/v1/plans" && method === "POST") {
+      response = await createPlan(request, env);
+    } else if (path === "/api/v1/corporate-actions" && method === "GET") {
+      response = await getCorporateActions(url, env);
+    } else if (path === "/api/v1/corporate-actions" && method === "POST") {
+      response = await postCorporateActions(request, env);
     } else {
       response = fail(404, "not_found", `no route for ${method} ${path}`);
     }

@@ -13,6 +13,7 @@ dependencies = [
     "requests>=2.32",
     "six>=1.17.0",
     "matplotlib>=3.11.2",
+    "mcp>=2.4.1",
 ]
 
 [dependency-groups]

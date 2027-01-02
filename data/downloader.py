@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -36,6 +36,9 @@ DAILY_DIR = "daily"
 DIVIDENDS_DIR = "dividends"
 CALENDAR_FILE = "calendar.parquet"
 META_FILE = "metadata.json"
+
+# 缓存缺失（首次落地）时的默认起始日，与历史全量下载口径一致。
+DEFAULT_START = "2019-09-01"
 
 DAILY_COLUMNS = ["date", "open", "high", "low", "close", "pre_close",
                  "volume", "amount", "adj_factor", "close_adj"]
@@ -199,8 +202,192 @@ def download_all(client, instruments: Sequence, start, end, cache_dir) -> dict:
     return meta
 
 
+def _day_after(iso: str) -> str:
+    """ISO 日期次日（``2021-01-04`` -> ``2021-01-05``）。"""
+    return (datetime.strptime(str(iso)[:10], "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def _ts_day_after(ts: str) -> str:
+    """``YYYYMMDD`` 次日（用于日历增量）。"""
+    return (datetime.strptime(str(ts)[:8], "%Y%m%d") + timedelta(days=1)).strftime("%Y%m%d")
+
+
+def _ts_to_iso(ts: str) -> str:
+    """``YYYYMMDD`` -> ``YYYY-MM-DD``。"""
+    return datetime.strptime(str(ts)[:8], "%Y%m%d").strftime("%Y-%m-%d")
+
+
+def _read_parquet(path: Path) -> Optional[pd.DataFrame]:
+    """读取已落库的缓存；缺失或损坏时返回 ``None``（按缺失处理，回退全量区间）。"""
+    if not path.exists():
+        return None
+    try:
+        df = pd.read_parquet(path)
+    except Exception:  # noqa: BLE001 - 缓存损坏不致命，按缺失重下
+        return None
+    return df if len(df) else None
+
+
+def _merge(existing: Optional[pd.DataFrame], fresh: Optional[pd.DataFrame], key: str) -> Optional[pd.DataFrame]:
+    """按 ``key`` 合并新旧数据：去重保留新值、按 ``key`` 升序；两处皆空返回 ``None``。"""
+    parts = [p for p in (existing, fresh) if p is not None and len(p)]
+    if not parts:
+        return None
+    if len(parts) == 1:
+        merged = parts[0].copy()
+    else:
+        old, new = parts
+        columns = list(new.columns)
+        for col in columns:
+            if col not in old.columns:
+                old = old.assign(**{col: pd.NA})
+        merged = pd.concat([old[columns], new], ignore_index=True)
+    return merged.drop_duplicates(subset=[key], keep="last").sort_values(key).reset_index(drop=True)
+
+
+def refresh_security(
+    client, instrument, end, cache_dir, *, default_start: str = DEFAULT_START
+) -> dict:
+    """**增量**刷新单只证券的日线与分红：只拉取缓存末尾之后的数据并合并。
+
+    与 :func:`download_security` 的区别：不覆盖历史，先读已有 Parquet 取末尾日期，
+    仅请求 ``[末尾次日, end]``；按 ``date``（分红按 ``ex_date``）去重后升序覆写。
+    缓存缺失时从 ``default_start`` 全量补全。
+    """
+    cache_dir = Path(cache_dir)
+    daily_dir = cache_dir / DAILY_DIR
+    dividends_dir = cache_dir / DIVIDENDS_DIR
+    daily_dir.mkdir(parents=True, exist_ok=True)
+    dividends_dir.mkdir(parents=True, exist_ok=True)
+    code = instrument.jq_code
+
+    # ---------- 日线 ----------
+    daily_path = daily_dir / f"{code}.parquet"
+    existing = _read_parquet(daily_path)
+    start = default_start if existing is None else _day_after(str(existing["date"].max()))
+
+    fresh: Optional[pd.DataFrame] = None
+    if start <= end:
+        raw = client.fund_daily(code, start, end)
+        if raw is not None and len(raw):
+            fresh = normalize_daily(raw, client.fund_adj(code, start, end), code)
+
+    daily = _merge(existing, fresh, "date")
+    if daily is None:
+        raise TushareError(f"{code} 无可用日线数据（缓存缺失且区间 {start}~{end} 无返回）")
+
+    report = validators.validate_daily(daily, code)
+    report.raise_if_invalid()
+    daily.to_parquet(daily_path, index=False)
+
+    # ---------- 分红 ----------
+    div_path = dividends_dir / f"{code}.parquet"
+    existing_div = _read_parquet(div_path)
+    div_start = default_start if existing_div is None else _day_after(str(existing_div["ex_date"].max()))
+
+    fresh_div: Optional[pd.DataFrame] = None
+    if div_start <= end:
+        candidate = normalize_dividends(client.fund_div(code, div_start, end), code)
+        fresh_div = candidate if len(candidate) else None
+
+    div = _merge(existing_div, fresh_div, "ex_date")
+    if div is None:
+        div = normalize_dividends(None, code)
+    div.to_parquet(div_path, index=False)
+
+    return {
+        "ts_code": instrument.ts_code,
+        "name": instrument.name,
+        "role": instrument.role,
+        "rows": int(len(daily)),
+        "start": report.start,
+        "end": report.end,
+        "columns": list(daily.columns),
+        "path": str(daily_path.relative_to(cache_dir)).replace("\\", "/"),
+        "sha256": _sha256(daily_path),
+        "validation": report.summary(),
+        "refreshed_from": start,
+        "dividends": {
+            "rows": int(len(div)),
+            "path": str(div_path.relative_to(cache_dir)).replace("\\", "/"),
+            "ex_dates": div["ex_date"].astype(str).tolist(),
+        },
+    }
+
+
+def refresh_calendar(
+    client, end, cache_dir, *, default_start: str = DEFAULT_START, exchange: str = "SSE"
+) -> dict:
+    """**增量**刷新交易日历：只拉取缓存末尾之后的日历，合并去重后覆写。"""
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = cache_dir / CALENDAR_FILE
+
+    existing = _read_parquet(path)
+    start = to_ts_date(default_start) if existing is None else _ts_day_after(str(existing["cal_date"].max()))
+    end_ts = to_ts_date(end)
+
+    fresh: Optional[pd.DataFrame] = None
+    if start <= end_ts:
+        cal = client.trade_calendar(start, end_ts, exchange=exchange)
+        if cal is not None and len(cal):
+            fresh = cal.sort_values("cal_date").reset_index(drop=True)
+
+    calendar = _merge(existing, fresh, "cal_date")
+    if calendar is None:
+        raise TushareError("交易日历缓存缺失且无返回数据")
+
+    report = validators.validate_calendar(calendar)
+    report.raise_if_invalid()
+    calendar.to_parquet(path, index=False)
+
+    return {
+        "exchange": exchange,
+        "rows": int(len(calendar)),
+        "start": str(calendar["cal_date"].min()),
+        "end": str(calendar["cal_date"].max()),
+        "path": CALENDAR_FILE,
+        "sha256": _sha256(path),
+        "validation": report.summary(),
+    }
+
+
+def refresh_all(
+    client, instruments: Sequence, end, cache_dir, *, default_start: str = DEFAULT_START
+) -> dict:
+    """**增量**刷新全证券池 + 日历，并更新 ``metadata.json``。"""
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    securities = {
+        inst.jq_code: refresh_security(client, inst, end, cache_dir, default_start=default_start)
+        for inst in instruments
+    }
+    calendar_meta = refresh_calendar(client, end, cache_dir, default_start=default_start)
+
+    starts = [s["start"] for s in securities.values() if s.get("start")]
+    meta = {
+        "generated_at": _now_iso(),
+        "range": {
+            "start": to_ts_date(min(starts)) if starts else to_ts_date(default_start),
+            "end": to_ts_date(end),
+        },
+        "unit_conversion": {"vol_to_shares": VOL_TO_SHARES, "amount_to_yuan": AMOUNT_TO_YUAN},
+        "calendar": calendar_meta,
+        "securities": securities,
+    }
+    (cache_dir / META_FILE).write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return meta
+
+
 def _cli(argv=None) -> int:
-    """命令行入口：``python -m data.downloader --start 2021-01-04 --end 2023-12-29``。"""
+    """命令行入口：``python -m data.downloader --start 2021-01-04 --end 2023-12-29``。
+
+    增量模式：``python -m data.downloader --refresh --end 2026-12-31``
+    （只拉取缓存末尾之后的数据；缓存缺失时从 ``--start`` 或 ``DEFAULT_START`` 补全）。
+    """
     import argparse
 
     from dotenv import load_dotenv
@@ -210,9 +397,10 @@ def _cli(argv=None) -> int:
 
     load_dotenv()
     parser = argparse.ArgumentParser(description="下载 Tushare 行情到本地 Parquet 缓存")
-    parser.add_argument("--start", required=True, help="起始日期 YYYY-MM-DD")
+    parser.add_argument("--start", help="起始日期 YYYY-MM-DD（全量必填；增量时作为补历史的起点）")
     parser.add_argument("--end", required=True, help="结束日期 YYYY-MM-DD")
     parser.add_argument("--cache-dir", default="data/cache")
+    parser.add_argument("--refresh", action="store_true", help="增量刷新：只拉取缓存末尾之后的数据")
     parser.add_argument("--probe", action="store_true", help="仅探测接口权限/字段，不下载")
     args = parser.parse_args(argv)
 
@@ -220,13 +408,25 @@ def _cli(argv=None) -> int:
     instruments = load_instruments()
 
     if args.probe:
-        report = client.probe(instruments[0].jq_code, args.start, args.end)
+        code = instruments[0].jq_code
+        report = client.probe(code, args.start or DEFAULT_START, args.end)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
 
-    meta = download_all(client, instruments, args.start, args.end, args.cache_dir)
+    if args.refresh:
+        meta = refresh_all(
+            client, instruments, args.end, args.cache_dir,
+            default_start=args.start or DEFAULT_START,
+        )
+        label = "增量刷新"
+    else:
+        if not args.start:
+            parser.error("--start 为必填（除非使用 --refresh）")
+        meta = download_all(client, instruments, args.start, args.end, args.cache_dir)
+        label = "全量下载"
+
     ok = all(s["validation"]["ok"] for s in meta["securities"].values())
-    print(f"下载完成: {len(meta['securities'])} 只证券, 校验={'通过' if ok else '存在错误'}")
+    print(f"{label}完成: {len(meta['securities'])} 只证券, 校验={'通过' if ok else '存在错误'}")
     for code, s in meta["securities"].items():
         print(f"  {code} rows={s['rows']} {s['start']}~{s['end']} ok={s['validation']['ok']}")
     return 0

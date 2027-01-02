@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional, Sequence
 
 import requests
 
@@ -119,3 +119,33 @@ class SyncClient:
 
     def get_daily_assets(self, run_id: str) -> Dict[str, Any]:
         return self._request("GET", "/api/v1/daily-assets", params={"run_id": run_id})
+
+    # ---------- 实盘策略状态（规划书 §10.1 / §7.2） ----------
+    def get_strategy_state(self, run_id: str) -> Dict[str, Any]:
+        """读 ``strategy_state``（day_count / live_start / cov_source / weights）。"""
+        return self._request("GET", "/api/v1/strategy-state", params={"run_id": run_id})
+
+    def put_strategy_state(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        """部分更新 ``strategy_state``（未提供的字段沿用旧值）。"""
+        return self._request("POST", "/api/v1/strategy-state", json_body=payload)
+
+    # ---------- 实盘账本写入（规划书 §8.1 / §10.4） ----------
+    def update_positions(
+        self,
+        *,
+        run_id: str,
+        updates: Sequence[Mapping[str, Any]],
+        note: Optional[str] = None,
+        edit_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """标的级数量更新（含伪标的 ``CASH``）；单事务 + 审计（§8.1）。"""
+        body: Dict[str, Any] = {"run_id": run_id, "updates": [dict(u) for u in updates]}
+        if note is not None:
+            body["note"] = note
+        if edit_id is not None:
+            body["edit_id"] = edit_id
+        return self._request("POST", "/api/v1/positions/update", json_body=body)
+
+    def create_plan(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        """留存完整调仓计划 JSON（``plan_id`` 主键，重复即幂等，§7.2）。"""
+        return self._request("POST", "/api/v1/plans", json_body=payload)
